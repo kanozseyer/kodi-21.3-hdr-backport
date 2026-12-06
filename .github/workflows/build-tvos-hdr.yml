@@ -19,7 +19,7 @@ concurrency:
 jobs:
   build:
     # GitHub's xcode-27 image is an Apple Silicon macOS runner with the tvOS SDK.
-    runs-on: xcode-27
+    runs-on: macos-26
     timeout-minutes: 360
     env:
       KODI_TAG: "21.3-Omega"
