@@ -10,7 +10,7 @@ This repository is for an experimental backport of the Kodi tvOS HDR10/HLG prese
 
 ## Important status
 
-The source backport is not yet implemented and no IPA is available yet. The workflow must not be treated as a successful build until its Xcode build and IPA packaging steps have both completed and the resulting artifact has been inspected.
+The Kodi 21.3 source backport is committed in `patches/0001-kodi-21.3-tvos-hdr10-hlg.patch`. GitHub Actions has confirmed that the patch applies cleanly to the `21.3-Omega` tag. The macOS build and IPA packaging are still in progress; no completed IPA is available until the workflow finishes successfully and the artifact is inspected.
 
 ## Upstream reference
 
