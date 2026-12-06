@@ -56,7 +56,7 @@ jobs:
           git -C "$SOURCE_DIR" diff --check
           git -C "$SOURCE_DIR" status --short
 
-      - name: Prepare bundled zlib for modern Apple SDKs
+      - name: Prepare native zlib for modern Apple SDKs
         shell: bash
         run: |
           set -euxo pipefail
@@ -65,38 +65,34 @@ jobs:
           import sys
 
           root = Path(sys.argv[1])
-          zlib_dir = root / "tools/depends/target/zlib"
+          zlib_dir = root / "tools/depends/native/zlib"
           makefile = zlib_dir / "Makefile"
           content = makefile.read_text()
           nl = chr(10)
           tab = chr(9)
-          slash = chr(92)
 
-          old_dep = "                                        03-android-fix_gz_intmax.patch" + nl
-          new_dep = (
-              "                                        03-android-fix_gz_intmax.patch " + slash + nl
-              + "                                        04-apple-fix_target_os_mac.patch" + nl
-          )
+          old_dep = "DEPS = ../../Makefile.include Makefile visibility.patch ../../download-files.include"
+          new_dep = "DEPS = ../../Makefile.include Makefile visibility.patch 04-apple-fix_target_os_mac.patch ../../download-files.include"
           if content.count(old_dep) != 1:
-              raise SystemExit("Unexpected Kodi 21.3 zlib DEPS layout; refusing to patch")
+              raise SystemExit("Unexpected Kodi 21.3 native zlib DEPS layout; refusing to patch")
           content = content.replace(old_dep, new_dep, 1)
 
-          old_rule = tab + "cd $(PLATFORM); patch -p1 -i ../02-all-static_only.patch" + nl
+          old_rule = tab + "cd $(PLATFORM); patch -p1 -i ../visibility.patch" + nl
           new_rule = old_rule + tab + "cd $(PLATFORM); patch -p1 -i ../04-apple-fix_target_os_mac.patch" + nl
           if content.count(old_rule) != 1:
-              raise SystemExit("Unexpected Kodi 21.3 zlib Makefile patch sequence; refusing to patch")
+              raise SystemExit("Unexpected Kodi 21.3 native zlib patch sequence; refusing to patch")
           makefile.write_text(content.replace(old_rule, new_rule, 1))
 
           zlib_patch = nl.join([
               "--- a/zutil.h",
               "+++ b/zutil.h",
-              "@@ -140,1 +140,1 @@",
+              "@@ -1,1 +1,1 @@",
               "-#if defined(MACOS) || defined(TARGET_OS_MAC)",
               "+#if defined(MACOS) || (defined(TARGET_OS_MAC) && !defined(__APPLE__))",
               ""
           ])
           (zlib_dir / "04-apple-fix_target_os_mac.patch").write_text(zlib_patch)
-          print("Prepared zlib 1.3 compatibility patch for Apple SDKs")
+          print("Prepared zlib 1.2.13 native-toolchain compatibility patch for Apple SDKs")
           PY
 
       - name: Install build tools
