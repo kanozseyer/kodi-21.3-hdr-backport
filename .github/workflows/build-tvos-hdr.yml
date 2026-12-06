@@ -56,6 +56,44 @@ jobs:
           git -C "$SOURCE_DIR" diff --check
           git -C "$SOURCE_DIR" status --short
 
+      - name: Prepare bundled zlib for modern Apple SDKs
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python3 - "$SOURCE_DIR" <<'PY'
+          from pathlib import Path
+          import sys
+
+          root = Path(sys.argv[1])
+          zlib_dir = root / "tools/depends/target/zlib"
+          makefile = zlib_dir / "Makefile"
+          content = makefile.read_text()
+
+          old_dep = "                                        03-android-fix_gz_intmax.patch\\n"
+          new_dep = (
+              "                                        03-android-fix_gz_intmax.patch \\\\n"
+              "                                        04-apple-fix_target_os_mac.patch\\n"
+          )
+          if content.count(old_dep) != 1:
+              raise SystemExit("Unexpected Kodi 21.3 zlib DEPS layout; refusing to patch")
+          content = content.replace(old_dep, new_dep, 1)
+
+          old_rule = "\\tcd $(PLATFORM); patch -p1 -i ../02-all-static_only.patch\\n"
+          new_rule = old_rule + "\\tcd $(PLATFORM); patch -p1 -i ../04-apple-fix_target_os_mac.patch\\n"
+          if content.count(old_rule) != 1:
+              raise SystemExit("Unexpected Kodi 21.3 zlib Makefile patch sequence; refusing to patch")
+          makefile.write_text(content.replace(old_rule, new_rule, 1))
+
+          zlib_patch = """--- a/zutil.h
+          +++ b/zutil.h
+          @@ -140,1 +140,1 @@
+          -#if defined(MACOS) || defined(TARGET_OS_MAC)
+          +#if defined(MACOS) || (defined(TARGET_OS_MAC) && !defined(__APPLE__))
+          """
+          (zlib_dir / "04-apple-fix_target_os_mac.patch").write_text(zlib_patch)
+          print("Prepared zlib 1.3 compatibility patch for Apple SDKs")
+          PY
+
       - name: Install build tools
         shell: bash
         run: |
