@@ -14,7 +14,7 @@ permissions:
 
 concurrency:
   group: kodi-21.3-tvos-hdr
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   build:
