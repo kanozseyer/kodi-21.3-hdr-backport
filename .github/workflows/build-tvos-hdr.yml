@@ -13,7 +13,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: kodi-21.3-tvos-hdr
+  group: kodi-21.3-tvos-hdr-zlib-fixed
   cancel-in-progress: true
 
 jobs:
