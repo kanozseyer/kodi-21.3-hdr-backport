@@ -28,4 +28,4 @@ The intended pipeline will:
 4. Package a valid unsigned IPA with a distinct bundle identifier.
 5. Upload the IPA as a GitHub Actions artifact.
 
-The workflow is not enabled until the backport patch and build commands have been validated against the exact Kodi 21.3 tree.
+The active workflow is `.github/workflows/build-tvos-hdr.yml`. It targets GitHub's hosted macOS 26 runner and produces an unsigned IPA artifact only after the build and archive checks pass. The source patch has applied cleanly to the exact `21.3-Omega` tag; the Xcode compile and packaging result are still pending.
