@@ -1054,31 +1054,31 @@
 +    endif()
    endif()
  endif()
-
+ 
 --- a/xbmc/windowing/tvos/WinSystemTVOS.h
 +++ b/xbmc/windowing/tvos/WinSystemTVOS.h
-@@ -11,18 +11,21 @@
+@@ -11,17 +11,20 @@
  #include "rendering/gles/RenderSystemGLES.h"
  #include "threads/CriticalSection.h"
  #include "threads/Timer.h"
 +#include "utils/HDRCapabilities.h"
  #include "windowing/OSScreenSaver.h"
  #include "windowing/WinSystem.h"
-
+ 
  #include <memory>
  #include <string>
  #include <vector>
-
+ 
 +#include <CoreMedia/CMFormatDescription.h>
  #include <CoreVideo/CVOpenGLESTextureCache.h>
-
+ 
  class IDispResource;
  class CVideoSyncTVos;
  struct CADisplayLinkWrapper;
 +enum class StreamHdrType;
-
+ 
  class CWinSystemTVOS : public CWinSystemBase, public CRenderSystemGLES, public ITimerCallback
-@@ -54,7 +57,13 @@ class CWinSystemTVOS : public CWinSystemBase, public CRenderSystemGLES, public I
+@@ -54,4 +57,9 @@ class CWinSystemTVOS : public CWinSystemBase, public CRenderSystemGLES, public I
    void UpdateResolutions() override;
    bool CanDoWindowed() override { return false; }
 +  bool SetHDR(const VideoPicture* videoPicture) override;
