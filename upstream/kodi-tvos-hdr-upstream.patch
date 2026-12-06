@@ -1,0 +1,1060 @@
+@@ -68,6 +68,13 @@ Several different strategies are used to draw your attention to certain pieces o
+ * **[Xcode](https://developer.apple.com/xcode/)**. Install it from the AppStore or from the **[Apple Developer Homepage](https://developer.apple.com/)**.
+ * Device with **tvOS 11.0 or newer** to install Kodi after build.
+ 
++HDR10 and HLG playback through the system video layer requires an HDR-capable
++Apple TV and display, tvOS 17 or newer, and a build made with the tvOS 17 SDK
++or newer. Enable **Match Dynamic Range** in tvOS Video and Audio settings and
++**Adjust display HDR mode** in Kodi's Player / Videos settings. Builds made with
++older SDKs retain the SDR playback path. Dolby Vision and HDR10+ dynamic
++metadata are not supported by this path.
++
+ Building for tvOS should work with the following combinations of Xcode and macOS versions:
+   * Xcode 12.4 against tvOS SDK 14.3 on 10.15.7 (Catalina)(recommended)(CI)
+   * Xcode 13.x against tvOS SDK 15.4 on 12.x (Monterey)(recommended)
+@@ -1099,6 +1099,23 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
+ 
+   pVideoPicture->hdrType = m_hints.hdrType;
+ 
++#if defined(TARGET_DARWIN_TVOS)
++  // Adaptive manifests may omit HDR signaling even when the decoded HEVC
++  // picture identifies an HDR10/HLG base layer. A Dolby Vision fallback is
++  // valid only when its profile and compatibility ID say so explicitly.
++  if (pVideoPicture->hdrType == StreamHdrType::HDR_TYPE_NONE &&
++      pVideoPicture->color_primaries == AVCOL_PRI_BT2020)
++  {
++    const bool noDolbyVision = m_hints.dovi.dv_profile == 0;
++    if (pVideoPicture->color_transfer == AVCOL_TRC_SMPTE2084 &&
++        (noDolbyVision || m_hints.HasHDR10DolbyVisionBaseLayer()))
++      pVideoPicture->hdrType = StreamHdrType::HDR_TYPE_HDR10;
++    else if (pVideoPicture->color_transfer == AVCOL_TRC_ARIB_STD_B67 &&
++             (noDolbyVision || m_hints.HasHLGDolbyVisionBaseLayer()))
++      pVideoPicture->hdrType = StreamHdrType::HDR_TYPE_HLG;
++  }
++#endif
++
+   AVFrameSideData* sd;
+ 
+   // https://github.com/FFmpeg/FFmpeg/blob/991d417692/doc/APIchanges#L18-L20
+@@ -15,6 +15,9 @@
+ #include "cores/VideoPlayer/Process/ProcessInfo.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
++#if defined(TARGET_DARWIN_TVOS)
++#include "windowing/tvos/WinSystemTVOS.h"
++#endif
+ 
+ #include <mutex>
+ 
+@@ -24,6 +27,16 @@ extern "C" {
+ 
+ using namespace VTB;
+ 
++#if defined(TARGET_DARWIN_TVOS)
++namespace
++{
++bool CanDisplayHLG(const CHDRCapabilities& caps)
++{
++  return caps.SupportsHLG() || caps.SupportsHDR10();
++}
++} // namespace
++#endif
++
+ //------------------------------------------------------------------------------
+ // Video Buffers
+ //------------------------------------------------------------------------------
+@@ -137,7 +150,27 @@ IHardwareDecoder* CDecoder::Create(CDVDStreamInfo &hint, CProcessInfo &processIn
+ #endif
+ 
+   if (fmt == AV_PIX_FMT_VIDEOTOOLBOX && CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(CSettings::SETTING_VIDEOPLAYER_USEVTB))
+-    return new VTB::CDecoder(processInfo);
++  {
++    bool hdrOutput = false;
++#if defined(TARGET_DARWIN_TVOS)
++    auto* winSystem = dynamic_cast<CWinSystemTVOS*>(CServiceBroker::GetWinSystem());
++    if (winSystem)
++    {
++      const bool canUseHDRVideoLayer = winSystem->CanUseHDRVideoLayer();
++      const CHDRCapabilities caps = winSystem->GetDisplayHDRCapabilities();
++      // InputStream addons can report the HDR transfer without filling in
++      // CDVDStreamInfo::bitdepth. The decoder negotiates the actual P010 format.
++      hdrOutput =
++          canUseHDRVideoLayer &&
++          (((hint.hdrType == StreamHdrType::HDR_TYPE_HDR10 ||
++             hint.HasHDR10DolbyVisionBaseLayer()) &&
++            caps.SupportsHDR10()) ||
++           ((hint.hdrType == StreamHdrType::HDR_TYPE_HLG || hint.HasHLGDolbyVisionBaseLayer()) &&
++            CanDisplayHLG(caps)));
++    }
++#endif
++    return new VTB::CDecoder(processInfo, hdrOutput, hint.dovi.dv_profile == 0);
++  }
+ 
+   return nullptr;
+ }
+@@ -148,8 +181,11 @@ bool CDecoder::Register()
+   return true;
+ }
+ 
+-CDecoder::CDecoder(CProcessInfo& processInfo)
+-  : m_processInfo(processInfo), m_videoBufferPool(std::make_shared<CVideoBufferPoolVTB>())
++CDecoder::CDecoder(CProcessInfo& processInfo, bool hdrOutput, bool allowColorTransferFallback)
++  : m_processInfo(processInfo),
++    m_hdrOutput(hdrOutput),
++    m_allowColorTransferFallback(allowColorTransferFallback),
++    m_videoBufferPool(std::make_shared<CVideoBufferPoolVTB>())
+ {
+   m_avctx = nullptr;
+ }
+@@ -171,11 +207,26 @@ bool CDecoder::Open(AVCodecContext *avctx, AVCodecContext* mainctx, enum AVPixel
+   if (!CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(CSettings::SETTING_VIDEOPLAYER_USEVTB))
+     return false;
+ 
++#if defined(TARGET_DARWIN_TVOS)
++  if (!m_hdrOutput && m_allowColorTransferFallback && avctx->color_primaries == AVCOL_PRI_BT2020)
++  {
++    auto* winSystem = dynamic_cast<CWinSystemTVOS*>(CServiceBroker::GetWinSystem());
++    if (winSystem && winSystem->CanUseHDRVideoLayer())
++    {
++      const CHDRCapabilities caps = winSystem->GetDisplayHDRCapabilities();
++      m_hdrOutput = (avctx->color_trc == AVCOL_TRC_SMPTE2084 && caps.SupportsHDR10()) ||
++                    (avctx->color_trc == AVCOL_TRC_ARIB_STD_B67 && CanDisplayHLG(caps));
++    }
++  }
++#endif
++
+   AVBufferRef *deviceRef =  av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_VIDEOTOOLBOX);
+   AVBufferRef *framesRef = av_hwframe_ctx_alloc(deviceRef);
+   AVHWFramesContext *framesCtx = (AVHWFramesContext*)framesRef->data;
+   framesCtx->format = AV_PIX_FMT_VIDEOTOOLBOX;
+-  framesCtx->sw_format = AV_PIX_FMT_NV12;
++  // The tvOS HDR video layer consumes P010 directly. The GLES renderer cannot
++  // preserve this precision, so all other playback keeps the existing NV12 path.
++  framesCtx->sw_format = m_hdrOutput ? AV_PIX_FMT_P010LE : AV_PIX_FMT_NV12;
+   avctx->hw_frames_ctx = framesRef;
+   m_avctx = avctx;
+ 
+@@ -45,7 +45,9 @@ class CVideoBufferVTB: public CVideoBuffer
+ class CDecoder: public IHardwareDecoder
+ {
+ public:
+-  CDecoder(CProcessInfo& processInfo);
++  CDecoder(CProcessInfo& processInfo,
++           bool hdrOutput = false,
++           bool allowColorTransferFallback = false);
+   ~CDecoder() override;
+   static IHardwareDecoder* Create(CDVDStreamInfo &hint, CProcessInfo &processInfo, AVPixelFormat fmt);
+   static bool Register();
+@@ -62,6 +64,8 @@ class CDecoder: public IHardwareDecoder
+   unsigned m_renderbuffers_count;
+   AVCodecContext *m_avctx;
+   CProcessInfo& m_processInfo;
++  bool m_hdrOutput = false;
++  bool m_allowColorTransferFallback = false;
+   CVideoBufferVTB *m_renderBuffer = nullptr;
+   std::shared_ptr<CVideoBufferPoolVTB> m_videoBufferPool;
+ };
+@@ -81,6 +81,17 @@ class CDVDStreamInfo
+   std::string stereo_mode; // stereoscopic 3d mode
+   AVDOVIDecoderConfigurationRecord dovi{};
+ 
++  // Dolby Vision profile 8 compatibility IDs 1 and 4 identify HDR10 and HLG
++  // base layers respectively.
++  bool HasHDR10DolbyVisionBaseLayer() const
++  {
++    return dovi.dv_profile == 8 && dovi.dv_bl_signal_compatibility_id == 1;
++  }
++  bool HasHLGDolbyVisionBaseLayer() const
++  {
++    return dovi.dv_profile == 8 && dovi.dv_bl_signal_compatibility_id == 4;
++  }
++
+   // AUDIO
+   int channels;
+   int samplerate;
+@@ -38,6 +38,10 @@ if(CORE_SYSTEM_NAME STREQUAL darwin_embedded)
+   if(TARGET ${APP_NAME_LC}::OpenGLES)
+     list(APPEND SOURCES RendererVTBGLES.cpp)
+     list(APPEND HEADERS RendererVTBGLES.h)
++    if(CORE_PLATFORM_NAME_LC STREQUAL tvos)
++      list(APPEND SOURCES RendererVTBDisplayLayer.mm)
++      list(APPEND HEADERS RendererVTBDisplayLayer.h)
++    endif()
+   endif()
+ endif()
+ 
+@@ -0,0 +1,46 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
++#include "cores/VideoPlayer/VideoRenderers/BaseRenderer.h"
++#include "threads/CriticalSection.h"
++
++// Presents the VideoToolbox P010 surface without passing it through an 8-bit
++// OpenGL ES framebuffer. Kodi's GUI is composited above the system video layer.
++class CRendererVTBDisplayLayer : public CBaseRenderer
++{
++public:
++  static CBaseRenderer* Create(CVideoBuffer* buffer);
++  static bool Register();
++
++  ~CRendererVTBDisplayLayer() override;
++
++  bool Configure(const VideoPicture& picture, float fps, unsigned int orientation) override;
++  bool IsConfigured() override { return m_configured; }
++  bool ConfigChanged(const VideoPicture& picture) override;
++  void AddVideoPicture(const VideoPicture& picture, int index) override;
++  void ReleaseBuffer(int index) override;
++  void UnInit() override;
++  bool Flush(bool saveBuffers) override;
++  void Update() override;
++  void RenderUpdate(
++      int index, int index2, bool clear, unsigned int flags, unsigned int alpha) override;
++  bool IsGuiLayer() override { return false; }
++  CRenderInfo GetRenderInfo() override;
++  bool SupportsMultiPassRendering() override { return false; }
++  bool Supports(ESCALINGMETHOD method) const override { return false; }
++
++private:
++  CVideoBuffer* m_buffers[NUM_BUFFERS]{};
++  StreamHdrType m_hdrType{};
++  bool m_configured{false};
++  int m_lastIndex{-1};
++  CRect m_lastRect;
++};
+@@ -0,0 +1,317 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "RendererVTBDisplayLayer.h"
++
++#include "../RenderFactory.h"
++#include "ServiceBroker.h"
++#include "cores/VideoPlayer/DVDCodecs/Video/VTB.h"
++#include "utils/log.h"
++#include "windowing/GraphicContext.h"
++#include "windowing/tvos/WinSystemTVOS.h"
++
++#include "platform/darwin/tvos/TVOSEAGLView.h"
++#include "platform/darwin/tvos/XBMCController.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstring>
++#include <iterator>
++#include <limits>
++#include <type_traits>
++
++#include <CoreMedia/CMSampleBuffer.h>
++#include <CoreVideo/CVImageBuffer.h>
++#include <CoreVideo/CVPixelBuffer.h>
++#import <Foundation/NSData.h>
++
++namespace
++{
++template<typename T>
++void PutBigEndian(uint8_t* bytes, size_t offset, double value)
++{
++  static_assert(std::is_same_v<T, uint16_t> || std::is_same_v<T, uint32_t>);
++  const T host =
++      static_cast<T>(std::llround(std::clamp(std::isfinite(value) ? value : 0.0, 0.0,
++                                             static_cast<double>(std::numeric_limits<T>::max()))));
++  T bigEndian;
++  if constexpr (std::is_same_v<T, uint16_t>)
++    bigEndian = CFSwapInt16HostToBig(host);
++  else
++    bigEndian = CFSwapInt32HostToBig(host);
++  memcpy(bytes + offset, &bigEndian, sizeof(bigEndian));
++}
++
++VTB::CVideoBufferVTB* GetVTBBuffer(CVideoBuffer* buffer)
++{
++  auto* vtb = dynamic_cast<VTB::CVideoBufferVTB*>(buffer);
++  return vtb && vtb->GetPB() ? vtb : nullptr;
++}
++
++void SetColorAttachments(CVPixelBufferRef pixelBuffer, const VideoPicture& picture)
++{
++  if (picture.hdrType != StreamHdrType::HDR_TYPE_HDR10 &&
++      picture.hdrType != StreamHdrType::HDR_TYPE_HLG)
++    return;
++
++  CVBufferSetAttachment(pixelBuffer, kCVImageBufferColorPrimariesKey,
++                        kCVImageBufferColorPrimaries_ITU_R_2020, kCVAttachmentMode_ShouldPropagate);
++  CVBufferSetAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey,
++                        kCVImageBufferYCbCrMatrix_ITU_R_2020, kCVAttachmentMode_ShouldPropagate);
++  CVBufferSetAttachment(pixelBuffer, kCVImageBufferTransferFunctionKey,
++                        picture.hdrType == StreamHdrType::HDR_TYPE_HLG
++                            ? kCVImageBufferTransferFunction_ITU_R_2100_HLG
++                            : kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ,
++                        kCVAttachmentMode_ShouldPropagate);
++
++  if (picture.hdrType != StreamHdrType::HDR_TYPE_HDR10)
++  {
++    CVBufferRemoveAttachment(pixelBuffer, kCVImageBufferMasteringDisplayColorVolumeKey);
++    CVBufferRemoveAttachment(pixelBuffer, kCVImageBufferContentLightLevelInfoKey);
++    return;
++  }
++
++  if (picture.hasDisplayMetadata && picture.displayMetadata.has_primaries &&
++      picture.displayMetadata.has_luminance)
++  {
++    // Mastering display colour volume SEI uses 24 big-endian bytes in G, B, R,
++    // white point, max/min luminance order (ISO/IEC 23008-2 D.2.28).
++    // Chromaticity coordinates use 1/50000 units; luminance uses 1/10000 cd/m^2.
++    constexpr double chromaticityScale = 50000.0;
++    constexpr double luminanceScale = 10000.0;
++    uint8_t bytes[24]{};
++    size_t offset = 0;
++    auto put16 = [&bytes, &offset](double value)
++    {
++      PutBigEndian<uint16_t>(bytes, offset, value);
++      offset += sizeof(uint16_t);
++    };
++    auto put32 = [&bytes, &offset](double value)
++    {
++      PutBigEndian<uint32_t>(bytes, offset, value);
++      offset += sizeof(uint32_t);
++    };
++    const auto& metadata = picture.displayMetadata;
++    for (size_t i = 0; i < std::size(metadata.display_primaries); ++i)
++    {
++      const size_t primary = (i + 1) % std::size(metadata.display_primaries);
++      put16(av_q2d(metadata.display_primaries[primary][0]) * chromaticityScale);
++      put16(av_q2d(metadata.display_primaries[primary][1]) * chromaticityScale);
++    }
++    put16(av_q2d(metadata.white_point[0]) * chromaticityScale);
++    put16(av_q2d(metadata.white_point[1]) * chromaticityScale);
++    put32(av_q2d(metadata.max_luminance) * luminanceScale);
++    put32(av_q2d(metadata.min_luminance) * luminanceScale);
++    NSData* data = [NSData dataWithBytes:bytes length:sizeof(bytes)];
++    CVBufferSetAttachment(pixelBuffer, kCVImageBufferMasteringDisplayColorVolumeKey,
++                          (__bridge CFDataRef)data, kCVAttachmentMode_ShouldPropagate);
++  }
++  else
++    CVBufferRemoveAttachment(pixelBuffer, kCVImageBufferMasteringDisplayColorVolumeKey);
++
++  if (picture.hasLightMetadata)
++  {
++    const unsigned maxContentLight = std::numeric_limits<uint16_t>::max();
++    uint16_t values[2] = {CFSwapInt16HostToBig(static_cast<uint16_t>(
++                              std::min(picture.lightMetadata.MaxCLL, maxContentLight))),
++                          CFSwapInt16HostToBig(static_cast<uint16_t>(
++                              std::min(picture.lightMetadata.MaxFALL, maxContentLight)))};
++    NSData* data = [NSData dataWithBytes:values length:sizeof(values)];
++    CVBufferSetAttachment(pixelBuffer, kCVImageBufferContentLightLevelInfoKey,
++                          (__bridge CFDataRef)data, kCVAttachmentMode_ShouldPropagate);
++  }
++  else
++    CVBufferRemoveAttachment(pixelBuffer, kCVImageBufferContentLightLevelInfoKey);
++}
++} // namespace
++
++CBaseRenderer* CRendererVTBDisplayLayer::Create(CVideoBuffer* buffer)
++{
++  auto* vtb = GetVTBBuffer(buffer);
++  if (!vtb || CVPixelBufferGetPixelFormatType(vtb->GetPB()) !=
++                  kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
++    return nullptr;
++  return new CRendererVTBDisplayLayer;
++}
++
++bool CRendererVTBDisplayLayer::Register()
++{
++  VIDEOPLAYER::CRendererFactory::RegisterRenderer("vtbav", Create);
++  return true;
++}
++
++CRendererVTBDisplayLayer::~CRendererVTBDisplayLayer()
++{
++  UnInit();
++}
++
++bool CRendererVTBDisplayLayer::Configure(const VideoPicture& picture,
++                                         float fps,
++                                         unsigned int orientation)
++{
++  auto* vtb = GetVTBBuffer(picture.videoBuffer);
++  if (!vtb)
++  {
++    CLog::Log(LOGERROR, "CRendererVTBDisplayLayer::Configure: missing VideoToolbox pixel buffer");
++    return false;
++  }
++  if (![g_xbmcController enableVideoLayer])
++  {
++    CLog::Log(LOGERROR, "CRendererVTBDisplayLayer::Configure: unable to enable video layer");
++    return false;
++  }
++
++  m_sourceWidth = picture.iWidth;
++  m_sourceHeight = picture.iHeight;
++  m_renderOrientation = orientation;
++  m_fps = fps;
++  m_hdrType = picture.hdrType;
++  CalculateFrameAspectRatio(picture.iDisplayWidth, picture.iDisplayHeight);
++  SetViewMode(m_videoSettings.m_ViewMode);
++  ManageRenderArea();
++
++  SetColorAttachments(vtb->GetPB(), picture);
++  const bool hdrRequested = CServiceBroker::GetWinSystem()->SetHDR(&picture);
++  CLog::Log(LOGINFO, "CRendererVTBDisplayLayer::Configure: P010 video layer, HDR request {}",
++            hdrRequested ? "accepted" : "rejected");
++  m_configured = true;
++  return true;
++}
++
++bool CRendererVTBDisplayLayer::ConfigChanged(const VideoPicture& picture)
++{
++  return picture.hdrType != m_hdrType;
++}
++
++void CRendererVTBDisplayLayer::AddVideoPicture(const VideoPicture& picture, int index)
++{
++  ReleaseBuffer(index);
++  if (index == m_lastIndex)
++    m_lastIndex = -1;
++  auto* vtb = GetVTBBuffer(picture.videoBuffer);
++  if (!vtb)
++  {
++    CLog::Log(LOGERROR,
++              "CRendererVTBDisplayLayer::AddVideoPicture: missing VideoToolbox pixel buffer");
++    return;
++  }
++  SetColorAttachments(vtb->GetPB(), picture);
++  m_buffers[index] = picture.videoBuffer;
++  m_buffers[index]->Acquire();
++}
++
++void CRendererVTBDisplayLayer::ReleaseBuffer(int index)
++{
++  if (m_buffers[index])
++  {
++    m_buffers[index]->Release();
++    m_buffers[index] = nullptr;
++  }
++}
++
++void CRendererVTBDisplayLayer::UnInit()
++{
++  if (!m_configured)
++    return;
++  for (int i = 0; i < NUM_BUFFERS; ++i)
++    ReleaseBuffer(i);
++  CServiceBroker::GetWinSystem()->SetHDR(nullptr);
++  [g_xbmcController disableVideoLayer];
++  m_lastIndex = -1;
++  m_configured = false;
++}
++
++bool CRendererVTBDisplayLayer::Flush(bool saveBuffers)
++{
++  [g_xbmcController flushVideoLayer];
++  m_lastIndex = -1;
++  if (!saveBuffers)
++  {
++    for (int i = 0; i < NUM_BUFFERS; ++i)
++      ReleaseBuffer(i);
++  }
++  return true;
++}
++
++void CRendererVTBDisplayLayer::Update()
++{
++  if (!m_configured)
++    return;
++  ManageRenderArea();
++  if (m_destRect != m_lastRect)
++  {
++    const auto& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
++    const CGSize boundsSize = g_xbmcController.glView.bounds.size;
++    const CGFloat sx = boundsSize.width / gfx.GetWidth();
++    const CGFloat sy = boundsSize.height / gfx.GetHeight();
++    [g_xbmcController
++        setVideoLayerFrame:CGRectMake(m_destRect.x1 * sx, m_destRect.y1 * sy,
++                                      m_destRect.Width() * sx, m_destRect.Height() * sy)];
++    m_lastRect = m_destRect;
++  }
++}
++
++void CRendererVTBDisplayLayer::RenderUpdate(
++    int index, int index2, bool clear, unsigned int flags, unsigned int alpha)
++{
++  if (!m_configured || index == m_lastIndex)
++    return;
++  Update();
++  auto* vtb = GetVTBBuffer(m_buffers[index]);
++  if (!vtb)
++  {
++    CLog::Log(LOGERROR,
++              "CRendererVTBDisplayLayer::RenderUpdate: missing VideoToolbox pixel buffer");
++    return;
++  }
++
++  CMVideoFormatDescriptionRef format = nullptr;
++  const OSStatus formatStatus =
++      CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, vtb->GetPB(), &format);
++  if (formatStatus != noErr)
++  {
++    CLog::Log(LOGERROR, "CRendererVTBDisplayLayer::RenderUpdate: format creation failed ({})",
++              formatStatus);
++    return;
++  }
++  CMSampleBufferRef sample = nullptr;
++  const OSStatus status =
++      CMSampleBufferCreateForImageBuffer(kCFAllocatorDefault, vtb->GetPB(), true, nullptr, nullptr,
++                                         format, &kCMTimingInfoInvalid, &sample);
++  CFRelease(format);
++  if (status != noErr || !sample)
++  {
++    CLog::Log(LOGERROR, "CRendererVTBDisplayLayer::RenderUpdate: sample creation failed ({})",
++              status);
++    if (sample)
++      CFRelease(sample);
++    return;
++  }
++
++  CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sample, true);
++  if (!attachments || CFArrayGetCount(attachments) != 1)
++  {
++    CLog::Log(LOGERROR, "CRendererVTBDisplayLayer::RenderUpdate: missing sample attachments");
++    CFRelease(sample);
++    return;
++  }
++  // CMSampleBufferCreateForImageBuffer creates one sample with one mutable dictionary.
++  auto dictionary = static_cast<CFMutableDictionaryRef>(
++      const_cast<void*>(CFArrayGetValueAtIndex(attachments, 0)));
++  CFDictionarySetValue(dictionary, kCMSampleAttachmentKey_DisplayImmediately, kCFBooleanTrue);
++  [g_xbmcController enqueueVideoSampleBuffer:sample];
++  CFRelease(sample);
++  m_lastIndex = index;
++}
++
++CRenderInfo CRendererVTBDisplayLayer::GetRenderInfo()
++{
++  CRenderInfo info;
++  info.max_buffer_size = NUM_BUFFERS;
++  return info;
++}
+@@ -8,6 +8,7 @@
+ 
+ #import <CoreGraphics/CGBase.h>
+ #import <CoreGraphics/CGGeometry.h>
++#import <CoreMedia/CMFormatDescription.h>
+ #import <Foundation/Foundation.h>
+ 
+ @class CADisplayLink;
+@@ -27,6 +28,9 @@ class CWinSystemTVOS;
+ - (float)getDisplayRate;
+ - (void)displayLinkTick:(CADisplayLink*)sender;
+ - (void)displayRateSwitch:(float)refreshRate withDynamicRange:(int)dynamicRange;
++- (BOOL)displayVideoFormatSwitch:(CMFormatDescriptionRef)formatDescription
++                     refreshRate:(float)refreshRate;
++- (void)displayDynamicRangeReset;
+ - (void)displayRateReset;
+ - (void)removeModeSwitchObserver;
+ - (void)addModeSwitchObserver;
+@@ -35,6 +39,9 @@ class CWinSystemTVOS;
+                         change:(NSDictionary*)change
+                        context:(void*)context;
+ - (const char*)stringFromDynamicRange:(int)dynamicRange;
++- (BOOL)supportsHDR;
++- (BOOL)supportsHLG;
++- (BOOL)canMatchVideoDynamicRange;
+ - (CGSize)getScreenSize;
+ - (instancetype)init;
+ @end
+@@ -20,6 +20,7 @@
+ #import "platform/darwin/tvos/XBMCController.h"
+ 
+ #import <AVFoundation/AVDisplayCriteria.h>
++#import <AVFoundation/AVPlayer.h>
+ #import <AVKit/AVDisplayManager.h>
+ #import <QuartzCore/CADisplayLink.h>
+ 
+@@ -90,6 +91,52 @@ - (void)displayRateSwitch:(float)refreshRate withDynamicRange:(int)dynamicRange
+   }
+ }
+ 
++- (BOOL)displayVideoFormatSwitch:(CMFormatDescriptionRef)formatDescription
++                     refreshRate:(float)refreshRate
++{
++#if __TV_OS_VERSION_MAX_ALLOWED >= 170000
++  if (@available(tvOS 17.0, *))
++  {
++    if (formatDescription == nullptr)
++    {
++      CLog::Log(LOGERROR, "TVOSDisplayManager: video format description is missing");
++      return NO;
++    }
++    if (![self canMatchVideoDynamicRange])
++    {
++      CLog::Log(LOGDEBUG, "TVOSDisplayManager: display criteria matching is disabled");
++      return NO;
++    }
++
++    AVDisplayCriteria* criteria = [[AVDisplayCriteria alloc] initWithRefreshRate:refreshRate
++                                                               formatDescription:formatDescription];
++    if (criteria == nil)
++    {
++      CLog::Log(LOGERROR, "TVOSDisplayManager: unable to create video display criteria");
++      return NO;
++    }
++
++    CLog::Log(LOGDEBUG, "TVOSDisplayManager: video format criteria dynamic range {}",
++              [self stringFromDynamicRange:criteria.videoDynamicRange]);
++
++    dispatch_async(dispatch_get_main_queue(), ^{
++      auto manager = [g_xbmcController avDisplayManager];
++      [self setDisplayCriteria:manager displayCriteria:criteria];
++    });
++    return YES;
++  }
++#endif
++  return NO;
++}
++
++- (void)displayDynamicRangeReset
++{
++  dispatch_async(dispatch_get_main_queue(), ^{
++    auto manager = [g_xbmcController avDisplayManager];
++    [self setDisplayCriteria:manager displayCriteria:nil];
++  });
++}
++
+ - (void)displayRateReset
+ {
+   if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
+@@ -199,15 +246,32 @@ - (const char*)stringFromDynamicRange:(int)dynamicRange
+   {
+     case 0 ... 1:
+       return "SDR";
+-    case 2 ... 3:
++    case 2:
+       return "HDR10";
++    case 3:
++      return "HLG";
+     case 4:
+       return "DolbyVision";
+     default:
+       return "Unknown";
+   }
+ }
+ 
++- (BOOL)supportsHDR
++{
++  return (AVPlayer.availableHDRModes & AVPlayerHDRModeHDR10) != 0;
++}
++
++- (BOOL)supportsHLG
++{
++  return (AVPlayer.availableHDRModes & AVPlayerHDRModeHLG) != 0;
++}
++
++- (BOOL)canMatchVideoDynamicRange
++{
++  return [g_xbmcController avDisplayManager].displayCriteriaMatchingEnabled;
++}
++
+ - (CGSize)getScreenSize
+ {
+   dispatch_sync(dispatch_get_main_queue(), ^{
+@@ -9,11 +9,13 @@
+ #include <memory>
+ #include <string>
+ 
++#import <CoreMedia/CMSampleBuffer.h>
+ #import <Foundation/Foundation.h>
+ #import <OpenGLES/EAGL.h>
+ #import <UIKit/UIKit.h>
+ 
+ @class AVDisplayManager;
++@class AVSampleBufferDisplayLayer;
+ @class DarwinEmbedNowPlayingInfoManager;
+ @class TVOSEAGLView;
+ @class TVOSLibInputHandler;
+@@ -38,6 +40,8 @@ class CFileItem;
+ @property(nonatomic, strong) DarwinEmbedNowPlayingInfoManager* MPNPInfoManager;
+ @property(nonatomic, strong) TVOSDisplayManager* displayManager;
+ @property(nonatomic, strong) TVOSEAGLView* glView;
++@property(nonatomic, strong) AVSampleBufferDisplayLayer* videoLayer;
++@property(atomic) NSUInteger videoLayerGeneration;
+ @property(nonatomic, strong) TVOSLibInputHandler* inputHandler;
+ 
+ - (void)pauseAnimation;
+@@ -49,6 +53,11 @@ class CFileItem;
+ - (void)enterForeground;
+ - (void)setFramebuffer;
+ - (bool)presentFramebuffer;
++- (BOOL)enableVideoLayer;
++- (void)disableVideoLayer;
++- (void)setVideoLayerFrame:(CGRect)frame;
++- (void)enqueueVideoSampleBuffer:(CMSampleBufferRef)sampleBuffer;
++- (void)flushVideoLayer;
+ - (void)activateKeyboard:(UIView*)view;
+ - (void)deactivateKeyboard:(UIView*)view;
+ - (void)nativeKeyboardActive:(bool)active;
+@@ -42,7 +42,11 @@
+ #import "platform/darwin/tvos/input/LibInputTouch.h"
+ #include "platform/darwin/tvos/powermanagement/TVOSPowerSyscall.h"
+ 
++#import <AVFoundation/AVSampleBufferDisplayLayer.h>
+ #import <AVKit/AVDisplayManager.h>
++#if __TV_OS_VERSION_MAX_ALLOWED >= 170000
++#import <AVFoundation/AVSampleBufferVideoRenderer.h>
++#endif
+ #import <AVKit/UIWindow.h>
+ #include <unistd.h>
+ 
+@@ -56,6 +60,8 @@ @implementation XBMCController
+ @synthesize displayManager;
+ @synthesize inputHandler;
+ @synthesize glView;
++@synthesize videoLayer;
++@synthesize videoLayerGeneration;
+ 
+ #pragma mark - UIView Keyboard
+ 
+@@ -159,6 +165,106 @@ - (bool)presentFramebuffer
+     return FALSE;
+ }
+ 
++- (BOOL)enableVideoLayer
++{
++#if __TV_OS_VERSION_MAX_ALLOWED >= 170000
++  if (@available(tvOS 17.0, *))
++  {
++    __block BOOL enabled = NO;
++    void (^configure)(void) = ^{
++      if (self.videoLayer == nil)
++      {
++        self.videoLayerGeneration = self.videoLayerGeneration + 1;
++        self.videoLayer = [AVSampleBufferDisplayLayer layer];
++        self.videoLayer.videoGravity = AVLayerVideoGravityResize;
++        self.videoLayer.frame = self.view.bounds;
++        [self.view.layer insertSublayer:self.videoLayer below:self.glView.layer];
++      }
++      self.glView.opaque = NO;
++      self.glView.layer.opaque = NO;
++      enabled = self.videoLayer != nil;
++    };
++    if ([NSThread isMainThread])
++      configure();
++    else
++      dispatch_sync(dispatch_get_main_queue(), configure);
++    return enabled;
++  }
++#endif
++  return NO;
++}
++
++- (void)disableVideoLayer
++{
++  void (^disable)(void) = ^{
++#if __TV_OS_VERSION_MAX_ALLOWED >= 170000
++    if (@available(tvOS 17.0, *))
++      [self.videoLayer.sampleBufferRenderer flush];
++#endif
++    self.videoLayerGeneration = self.videoLayerGeneration + 1;
++    [self.videoLayer removeFromSuperlayer];
++    self.videoLayer = nil;
++    self.glView.layer.opaque = YES;
++    self.glView.opaque = YES;
++  };
++  if ([NSThread isMainThread])
++    disable();
++  else
++    dispatch_sync(dispatch_get_main_queue(), disable);
++}
++
++- (void)setVideoLayerFrame:(CGRect)frame
++{
++  const NSUInteger generation = self.videoLayerGeneration;
++  dispatch_async(dispatch_get_main_queue(), ^{
++    if (self.videoLayerGeneration == generation)
++      self.videoLayer.frame = frame;
++  });
++}
++
++- (void)enqueueVideoSampleBuffer:(CMSampleBufferRef)sampleBuffer
++{
++#if __TV_OS_VERSION_MAX_ALLOWED >= 170000
++  if (@available(tvOS 17.0, *))
++  {
++    const NSUInteger generation = self.videoLayerGeneration;
++    CFRetain(sampleBuffer);
++    dispatch_async(dispatch_get_main_queue(), ^{
++      AVSampleBufferVideoRenderer* renderer =
++          self.videoLayerGeneration == generation ? self.videoLayer.sampleBufferRenderer : nil;
++      if (renderer != nil)
++      {
++        if (renderer.status == AVQueuedSampleBufferRenderingStatusFailed)
++        {
++          CLog::Log(LOGWARNING, "XBMCController: video renderer failed (code {}), flushing",
++                    renderer.error.code);
++          [renderer flush];
++        }
++        if (renderer.readyForMoreMediaData)
++          [renderer enqueueSampleBuffer:sampleBuffer];
++      }
++      CFRelease(sampleBuffer);
++    });
++  }
++#endif
++}
++
++- (void)flushVideoLayer
++{
++#if __TV_OS_VERSION_MAX_ALLOWED >= 170000
++  if (@available(tvOS 17.0, *))
++  {
++    // Frames submitted before a seek must not arrive after the flush.
++    const NSUInteger generation = self.videoLayerGeneration + 1;
++    self.videoLayerGeneration = generation;
++    dispatch_async(dispatch_get_main_queue(), ^{
++      if (self.videoLayerGeneration == generation)
++        [self.videoLayer.sampleBufferRenderer flush];
++    });
++  }
++#endif
++}
++
+ - (CGRect)fullscreenSubviewFrame
+ {
+     return UIScreen.mainScreen.bounds;
+@@ -244,6 +244,7 @@ class CWinSystemBase
+    *
+    */
+   virtual bool SetHDR(const VideoPicture* videoPicture) { return false; }
++  // UWP refreshes cached HDR state on the UI thread when this is queried.
+   virtual bool IsHDRDisplay() { return false; }
+   virtual HDR_STATUS ToggleHDR() { return HDR_STATUS::HDR_UNSUPPORTED; }
+   virtual HDR_STATUS GetOSHDRStatus() { return HDR_STATUS::HDR_UNSUPPORTED; }
+@@ -11,18 +11,21 @@
+ #include "rendering/gles/RenderSystemGLES.h"
+ #include "threads/CriticalSection.h"
+ #include "threads/Timer.h"
++#include "utils/HDRCapabilities.h"
+ #include "windowing/OSScreenSaver.h"
+ #include "windowing/WinSystem.h"
+ 
+ #include <memory>
+ #include <string>
+ #include <vector>
+ 
++#include <CoreMedia/CMFormatDescription.h>
+ #include <CoreVideo/CVOpenGLESTextureCache.h>
+ 
+ class IDispResource;
+ class CVideoSyncTVos;
+ struct CADisplayLinkWrapper;
++enum class StreamHdrType;
+ 
+ class CWinSystemTVOS : public CWinSystemBase, public CRenderSystemGLES, public ITimerCallback
+ {
+@@ -54,6 +57,11 @@ class CWinSystemTVOS : public CWinSystemBase, public CRenderSystemGLES, public I
+   int GetBufferAge() override { return 3; }
+   void UpdateResolutions() override;
+   bool CanDoWindowed() override { return false; }
++  bool SetHDR(const VideoPicture* videoPicture) override;
++  bool IsHDRDisplay() override;
++  HDR_STATUS GetOSHDRStatus() override { return m_hdrStatus; }
++  CHDRCapabilities GetDisplayHDRCapabilities() const override;
++  bool CanUseHDRVideoLayer();
+ 
+   void ShowOSMouse(bool show) override {}
+   bool HasCursor() override;
+@@ -104,5 +112,9 @@ class CWinSystemTVOS : public CWinSystemBase, public CRenderSystemGLES, public I
+   bool GetScreenResolution(int* w, int* h, double* fps, int screenIdx);
+   void FillInVideoModes(int screenIdx);
+   bool SwitchToVideoMode(int width, int height, double refreshrate);
++  StreamHdrType GetSupportedHDRType(const VideoPicture* videoPicture) const;
+   CADisplayLinkWrapper* m_pDisplayLink;
++  HDR_STATUS m_hdrStatus = HDR_STATUS::HDR_OFF;
++  CMFormatDescriptionRef m_hdrFormatDescription = nullptr;
++  float m_requestedRefreshRate{};
+ };
+@@ -13,8 +13,10 @@
+ #include "cores/RetroPlayer/process/ios/RPProcessInfoIOS.h"
+ #include "cores/RetroPlayer/rendering/VideoRenderers/RPRendererOpenGLES.h"
+ #include "cores/VideoPlayer/DVDCodecs/DVDFactoryCodec.h"
++#include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
+ #include "cores/VideoPlayer/DVDCodecs/Video/VTB.h"
+ #include "cores/VideoPlayer/Process/ios/ProcessInfoIOS.h"
++#include "cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVTBDisplayLayer.h"
+ #include "cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVTBGLES.h"
+ #include "cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h"
+ #include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
+@@ -43,6 +45,7 @@
+ #include <mutex>
+ #include <vector>
+ 
++#import <CoreMedia/CMFormatDescription.h>
+ #import <Foundation/Foundation.h>
+ #import <OpenGLES/ES2/gl.h>
+ #import <OpenGLES/ES2/glext.h>
+@@ -148,6 +151,8 @@ - (void)runDisplayLink;
+ 
+ CWinSystemTVOS::~CWinSystemTVOS()
+ {
++  if (m_hdrFormatDescription)
++    CFRelease(m_hdrFormatDescription);
+   m_pDisplayLink->callbackClass = nil;
+   delete m_pDisplayLink;
+ }
+@@ -194,6 +199,7 @@ - (void)runDisplayLink;
+   VTB::CDecoder::Register();
+   VIDEOPLAYER::CRendererFactory::ClearRenderer();
+   CLinuxRendererGLES::Register();
++  CRendererVTBDisplayLayer::Register();
+   CRendererVTB::Register();
+   VIDEOPLAYER::CProcessInfoIOS::Register();
+   RETRO::CRPProcessInfoIOS::Register();
+@@ -236,14 +242,130 @@ - (void)runDisplayLink;
+ 
+ bool CWinSystemTVOS::SwitchToVideoMode(int width, int height, double refreshrate)
+ {
+-  /*! @todo Currently support SDR dynamic range only. HDR shouldn't be done during
+-   *  a modeswitch. Look to create supplemental method to handle sdr/hdr enable
+-   */
+-  [g_xbmcController.displayManager displayRateSwitch:refreshrate
+-                                    withDynamicRange:0 /*dynamicRange*/];
++  m_requestedRefreshRate = static_cast<float>(refreshrate);
++  if (m_hdrStatus == HDR_STATUS::HDR_ON && m_hdrFormatDescription)
++  {
++    if ([g_xbmcController.displayManager displayVideoFormatSwitch:m_hdrFormatDescription
++                                                      refreshRate:m_requestedRefreshRate])
++      return true;
++    SetHDR(nullptr);
++  }
++
++  [g_xbmcController.displayManager displayRateSwitch:refreshrate withDynamicRange:0 /* SDR */];
+   return true;
+ }
+ 
++StreamHdrType CWinSystemTVOS::GetSupportedHDRType(const VideoPicture* videoPicture) const
++{
++  if (!videoPicture)
++    return StreamHdrType::HDR_TYPE_NONE;
++
++  const CHDRCapabilities caps = GetDisplayHDRCapabilities();
++
++  // A display may accept HLG sample buffers even when AVPlayer's deprecated
++  // HLG mode bit is clear. Let AVDisplayCriteria select the actual HDMI mode.
++  if (videoPicture->hdrType == StreamHdrType::HDR_TYPE_HLG &&
++      (caps.SupportsHLG() || caps.SupportsHDR10()))
++    return StreamHdrType::HDR_TYPE_HLG;
++
++  if (videoPicture->hdrType == StreamHdrType::HDR_TYPE_HDR10 && caps.SupportsHDR10())
++  {
++    return StreamHdrType::HDR_TYPE_HDR10;
++  }
++
++  return StreamHdrType::HDR_TYPE_NONE;
++}
++
++bool CWinSystemTVOS::SetHDR(const VideoPicture* videoPicture)
++{
++  const StreamHdrType hdrType =
++      CanUseHDRVideoLayer() ? GetSupportedHDRType(videoPicture) : StreamHdrType::HDR_TYPE_NONE;
++  auto* buffer =
++      videoPicture ? dynamic_cast<VTB::CVideoBufferVTB*>(videoPicture->videoBuffer) : nullptr;
++  CVPixelBufferRef pixelBuffer = buffer ? buffer->GetPB() : nullptr;
++  if (hdrType == StreamHdrType::HDR_TYPE_NONE || !pixelBuffer ||
++      CVPixelBufferGetPixelFormatType(pixelBuffer) !=
++          kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
++  {
++    if (m_hdrFormatDescription)
++    {
++      CFRelease(m_hdrFormatDescription);
++      m_hdrFormatDescription = nullptr;
++    }
++    if (m_hdrStatus == HDR_STATUS::HDR_ON)
++      [g_xbmcController.displayManager displayDynamicRangeReset];
++    m_hdrStatus = HDR_STATUS::HDR_OFF;
++    m_requestedRefreshRate = 0.0f;
++    return false;
++  }
++
++  CMVideoFormatDescriptionRef formatDescription = nullptr;
++  const OSStatus formatStatus = CMVideoFormatDescriptionCreateForImageBuffer(
++      kCFAllocatorDefault, pixelBuffer, &formatDescription);
++  if (formatStatus != noErr)
++  {
++    CLog::Log(LOGERROR, "CWinSystemTVOS::SetHDR: format creation failed ({})", formatStatus);
++    SetHDR(nullptr);
++    return false;
++  }
++
++  const float rate = m_requestedRefreshRate > 0.0f
++                         ? m_requestedRefreshRate
++                         : [g_xbmcController.displayManager getDisplayRate];
++  const bool accepted = [g_xbmcController.displayManager displayVideoFormatSwitch:formatDescription
++                                                                      refreshRate:rate];
++  if (accepted)
++  {
++    if (m_hdrFormatDescription)
++      CFRelease(m_hdrFormatDescription);
++    m_hdrFormatDescription = formatDescription;
++    m_hdrStatus = HDR_STATUS::HDR_ON;
++    CLog::Log(LOGDEBUG, "CWinSystemTVOS::SetHDR: requesting {}",
++              hdrType == StreamHdrType::HDR_TYPE_HLG ? "HLG" : "HDR10");
++  }
++  else
++  {
++    CLog::Log(LOGWARNING, "CWinSystemTVOS::SetHDR: display request rejected");
++    CFRelease(formatDescription);
++    SetHDR(nullptr);
++  }
++  return accepted;
++}
++
++bool CWinSystemTVOS::CanUseHDRVideoLayer()
++{
++#if __TV_OS_VERSION_MAX_ALLOWED >= 170000
++  if (@available(tvOS 17.0, *))
++  {
++    const bool hdrEnabled = IsHDRDisplaySettingEnabled();
++    const bool matchingEnabled = [g_xbmcController.displayManager canMatchVideoDynamicRange];
++    CLog::Log(LOGDEBUG, "CWinSystemTVOS::CanUseHDRVideoLayer: HDR setting {}, display matching {}",
++              hdrEnabled, matchingEnabled);
++    return hdrEnabled && matchingEnabled;
++  }
++#endif
++  return false;
++}
++
++bool CWinSystemTVOS::IsHDRDisplay()
++{
++  const CHDRCapabilities caps = GetDisplayHDRCapabilities();
++  return caps.SupportsHDR10() || caps.SupportsHLG();
++}
++
++CHDRCapabilities CWinSystemTVOS::GetDisplayHDRCapabilities() const
++{
++  CHDRCapabilities caps;
++
++  if ([g_xbmcController.displayManager supportsHDR])
++    caps.SetHDR10();
++
++  if ([g_xbmcController.displayManager supportsHLG])
++    caps.SetHLG();
++
++  return caps;
++}
++
+ bool CWinSystemTVOS::GetScreenResolution(int* w, int* h, double* fps, int screenIdx)
+ {
+   *w = [g_xbmcController.displayManager getScreenSize].width;
