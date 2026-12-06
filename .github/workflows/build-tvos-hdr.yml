@@ -24,8 +24,8 @@ jobs:
     env:
       KODI_TAG: "21.3-Omega"
       APP_BUNDLE_ID: "tv.kodi.kodi213hdr"
-      BUILD_DIR: "${{ runner.temp }}/kodi-build"
-      SOURCE_DIR: "${{ runner.temp }}/kodi-src"
+      BUILD_DIR: "${{ github.workspace }}/../kodi-build"
+      SOURCE_DIR: "${{ github.workspace }}/../kodi-src"
     steps:
       - name: Check out backport recipe
         uses: actions/checkout@v4
