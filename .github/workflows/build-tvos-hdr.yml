@@ -86,7 +86,7 @@ jobs:
           zlib_patch = nl.join([
               "--- a/zutil.h",
               "+++ b/zutil.h",
-              "@@ -1,1 +1,1 @@",
+              "@@ -140,1 +140,1 @@",
               "-#if defined(MACOS) || defined(TARGET_OS_MAC)",
               "+#if defined(MACOS) || (defined(TARGET_OS_MAC) && !defined(__APPLE__))",
               ""
