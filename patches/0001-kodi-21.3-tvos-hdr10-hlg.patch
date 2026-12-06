@@ -1100,14 +1100,14 @@
  };
 --- a/tools/depends/target/zlib/Makefile
 +++ b/tools/depends/target/zlib/Makefile
-@@ -1,6 +1,7 @@
+@@ -1,5 +1,6 @@
  include ../../Makefile.include ZLIB-VERSION ../../download-files.include
  DEPS = ../../Makefile.include Makefile ZLIB-VERSION ../../download-files.include \
                                          01-all-disable_tests.patch \
                                          02-all-static_only.patch \
-                                         03-android-fix_gz_intmax.patch
+-                                        03-android-fix_gz_intmax.patch
++                                        03-android-fix_gz_intmax.patch \
 +                                        04-apple-fix_target_os_mac.patch
-
 @@ -16,9 +17,10 @@
  $(PLATFORM): $(DEPS) | $(TARBALLS_LOCATION)/$(ARCHIVE).$(HASH_TYPE)
  	rm -rf $(PLATFORM); mkdir -p $(PLATFORM)/build
